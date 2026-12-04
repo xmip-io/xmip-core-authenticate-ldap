@@ -50,7 +50,20 @@ use identify::evidence::{self, PASSWORD};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
-use xcore::{Mechanism, mechanism};
+use xcore::{Assurance, IdentityClass, Layer, Mechanism};
+
+/// The mechanism this module implements, declared here: a user name and
+/// password proven by a bind at a directory.
+#[must_use]
+pub fn mechanism() -> Mechanism {
+    Mechanism::declare(
+        env!("CARGO_PKG_NAME"),
+        "ldap",
+        IdentityClass::SharedSecret,
+        Layer::Transport,
+        Assurance::Authenticates,
+    )
+}
 
 /// Where the username goes in a DN template.
 pub const PLACEHOLDER: &str = "{username}";
@@ -280,7 +293,7 @@ impl LdapAuthenticator {
 
 impl Authenticator for LdapAuthenticator {
     fn mechanism(&self) -> Mechanism {
-        mechanism::ldap()
+        crate::mechanism()
     }
 
     fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
@@ -323,6 +336,7 @@ impl Authenticator for LdapAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use authenticate::mechanism;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -417,7 +431,7 @@ mod tests {
         );
         // A claim the first gate already filed under this mechanism reads too.
         let filed =
-            Presented::passed(mechanism::ldap(), "alice").with_proof(evidence::PASSWORD, "pencil");
+            Presented::passed(crate::mechanism(), "alice").with_proof(evidence::PASSWORD, "pencil");
         assert_eq!(verifier.verify(&filed).expect("verified"), Verified::Proven);
         assert_eq!(verifier.mechanism().name(), "ldap");
         assert_eq!(verifier.endpoint(), directory.endpoint);

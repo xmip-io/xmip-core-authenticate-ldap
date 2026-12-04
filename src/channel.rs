@@ -157,13 +157,13 @@ mod tests {
     use super::*;
     use crate::{BindRequest, BindResponse, LdapAuthenticator};
     use authenticate::Authenticator;
+    use authenticate::mechanism;
     use context::Verified;
     use identify::Presented;
     use identify::evidence;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;
-    use xcore::mechanism;
 
     const TEMPLATE: &str = "uid={username},ou=people,dc=example,dc=org";
 
