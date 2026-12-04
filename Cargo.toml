@@ -3,7 +3,7 @@ name = "xmip-core-authenticate-ldap"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-authenticate-ldap"
+repository = "https://github.com/xmip-io/xmip-core-authenticate-ldap"
 description = "Authenticate by LDAP: proves a username and password by a simple bind at the directory, RFC 4511 inside TLS: StartTLS or LDAPS. A xmip-core-authenticate technology."
 publish.workspace = true
 
