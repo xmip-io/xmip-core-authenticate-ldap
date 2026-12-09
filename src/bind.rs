@@ -15,7 +15,7 @@
 // LDAP speaks BER: Active Directory writes every length as 0x84 and four
 // bytes, which the DER reader refuses.
 use asn1::ber::expect;
-use asn1::{ENUMERATED, INTEGER, OCTET_STRING, SEQUENCE, integer, read_integer, tlv};
+use asn1::{ENUMERATED, INTEGER, OCTET_STRING, SEQUENCE, integer, read_integer, tlv, write_tlv};
 use authenticate::AuthenticateError;
 use std::fmt;
 use std::io::Read;
@@ -24,6 +24,8 @@ use std::io::Read;
 pub const BIND_REQUEST: u8 = 0x60;
 /// `[APPLICATION 1]`, constructed: a `BindResponse`.
 pub const BIND_RESPONSE: u8 = 0x61;
+/// `[APPLICATION 2]`, primitive: an `UnbindRequest`, its contents empty.
+const UNBIND_REQUEST: u8 = 0x42;
 /// `[0]`, primitive: the simple authentication choice, a password.
 pub const SIMPLE: u8 = 0x80;
 /// The protocol version a bind asks for.
@@ -58,7 +60,7 @@ pub fn read_message(stream: &mut impl Read) -> Result<Vec<u8>, AuthenticateError
 #[must_use]
 pub fn unbind(message_id: i64) -> Vec<u8> {
     let mut contents = tlv(INTEGER, &integer(message_id));
-    contents.extend_from_slice(&[0x42, 0x00]);
+    write_tlv(&mut contents, UNBIND_REQUEST, &[]);
     tlv(SEQUENCE, &contents)
 }
 
@@ -86,8 +88,20 @@ pub const fn result_name(code: i64) -> &'static str {
 }
 
 fn text(contents: &[u8], what: &str) -> Result<String, AuthenticateError> {
-    String::from_utf8(contents.to_vec())
+    str::from_utf8(contents)
+        .map(str::to_owned)
         .map_err(|_| AuthenticateError::new(format!("the bind's {what} is not UTF-8")))
+}
+
+/// The `LDAPMessage` carrying a simple bind under `message_id` as `name`
+/// with `password`, written from what the caller holds.
+pub(crate) fn request(message_id: i64, name: &str, password: &str) -> Vec<u8> {
+    let mut bind = tlv(INTEGER, &integer(VERSION));
+    write_tlv(&mut bind, OCTET_STRING, name.as_bytes());
+    write_tlv(&mut bind, SIMPLE, password.as_bytes());
+    let mut contents = tlv(INTEGER, &integer(message_id));
+    write_tlv(&mut contents, BIND_REQUEST, &bind);
+    tlv(SEQUENCE, &contents)
 }
 
 /// The envelope: the message id, then the operation under `operation`.
@@ -123,12 +137,7 @@ impl BindRequest {
     /// The `LDAPMessage` carrying this bind.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut bind = tlv(INTEGER, &integer(VERSION));
-        bind.extend_from_slice(&tlv(OCTET_STRING, self.name.as_bytes()));
-        bind.extend_from_slice(&tlv(SIMPLE, self.password.as_bytes()));
-        let mut contents = tlv(INTEGER, &integer(self.message_id));
-        contents.extend_from_slice(&tlv(BIND_REQUEST, &bind));
-        tlv(SEQUENCE, &contents)
+        request(self.message_id, &self.name, &self.password)
     }
 
     /// Read an `LDAPMessage` as a simple bind, as a directory does.
@@ -197,10 +206,10 @@ impl BindResponse {
     /// extended operation's ([`crate::start_tls`]).
     pub(crate) fn encode_as(&self, operation: u8) -> Vec<u8> {
         let mut result = tlv(ENUMERATED, &integer(self.result_code));
-        result.extend_from_slice(&tlv(OCTET_STRING, self.matched_dn.as_bytes()));
-        result.extend_from_slice(&tlv(OCTET_STRING, self.diagnostic.as_bytes()));
+        write_tlv(&mut result, OCTET_STRING, self.matched_dn.as_bytes());
+        write_tlv(&mut result, OCTET_STRING, self.diagnostic.as_bytes());
         let mut contents = tlv(INTEGER, &integer(self.message_id));
-        contents.extend_from_slice(&tlv(operation, &result));
+        write_tlv(&mut contents, operation, &result);
         tlv(SEQUENCE, &contents)
     }
 
@@ -230,6 +239,24 @@ impl BindResponse {
     }
 }
 
+/// The result as a reason reads it: the code, the name RFC 4511 gives it,
+/// and what the directory said where it said anything,
+/// `51 (busy): try again later`.
+impl fmt::Display for BindResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({})",
+            self.result_code,
+            result_name(self.result_code)
+        )?;
+        if !self.diagnostic.is_empty() {
+            write!(f, ": {}", self.diagnostic)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,7 +264,7 @@ mod tests {
     #[test]
     fn an_answer_larger_than_a_bind_response_is_refused_saying_whose() {
         let mut huge: &[u8] = &[0x30, 0x84, 0x7f, 0xff, 0xff, 0xff];
-        let failure = read_message(&mut huge).expect_err("refused");
+        let failure = read_message(&mut huge).expect_err("an answer that large should be refused");
         assert!(
             failure.message.starts_with("the directory's answer: "),
             "{}",
@@ -261,7 +288,10 @@ mod tests {
                 b'=', b'a', 0x80, 0x02, b'p', b'w'
             ]
         );
-        assert_eq!(BindRequest::decode(&wire).expect("read"), request);
+        assert_eq!(
+            BindRequest::decode(&wire).expect("the message should read back"),
+            request
+        );
         assert!(!format!("{request:?}").contains("pw"));
     }
 
@@ -270,7 +300,7 @@ mod tests {
         let response = BindResponse::answering(7, INVALID_CREDENTIALS).saying("80090308: 52e");
         let wire = response.encode();
         assert_eq!(&wire[..7], [0x30, 0x19, 0x02, 0x01, 0x07, 0x61, 0x14]);
-        let read = BindResponse::decode(&wire).expect("read");
+        let read = BindResponse::decode(&wire).expect("the message should read back");
         assert_eq!(read, response);
         assert_eq!(result_name(read.result_code), "invalidCredentials");
         assert_eq!(result_name(SUCCESS), "success");
@@ -284,10 +314,11 @@ mod tests {
             name: String::new(),
             password: "x".to_string(),
         };
-        let failure = BindResponse::decode(&request.encode()).expect_err("refused");
+        let failure =
+            BindResponse::decode(&request.encode()).expect_err("the message should be refused");
         assert!(failure.message.contains("0x61"), "{}", failure.message);
         let failure = BindRequest::decode(&BindResponse::answering(1, SUCCESS).encode())
-            .expect_err("refused");
+            .expect_err("the message should be refused");
         assert!(failure.message.contains("0x60"), "{}", failure.message);
         assert!(BindRequest::decode(&unbind(2)).is_err());
     }
@@ -301,7 +332,7 @@ mod tests {
         }
         .encode();
         wire[9] = 2;
-        let failure = BindRequest::decode(&wire).expect_err("refused");
+        let failure = BindRequest::decode(&wire).expect_err("the message should be refused");
         assert!(failure.message.contains("version 2"), "{}", failure.message);
         assert_eq!(unbind(2), [0x30, 0x05, 0x02, 0x01, 0x02, 0x42, 0x00]);
     }
