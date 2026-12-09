@@ -90,7 +90,7 @@ pub const fn result_name(code: i64) -> &'static str {
 fn text(contents: &[u8], what: &str) -> Result<String, AuthenticateError> {
     str::from_utf8(contents)
         .map(str::to_owned)
-        .map_err(|_| AuthenticateError::new(format!("the bind's {what} is not UTF-8")))
+        .map_err(|cause| AuthenticateError::new(format!("the bind's {what} is not UTF-8: {cause}")))
 }
 
 /// The `LDAPMessage` carrying a simple bind under `message_id` as `name`
@@ -260,6 +260,7 @@ impl fmt::Display for BindResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn an_answer_larger_than_a_bind_response_is_refused_saying_whose() {
@@ -320,7 +321,7 @@ mod tests {
         let failure = BindRequest::decode(&BindResponse::answering(1, SUCCESS).encode())
             .expect_err("the message should be refused");
         assert!(failure.message.contains("0x60"), "{}", failure.message);
-        assert!(BindRequest::decode(&unbind(2)).is_err());
+        assert_matches!(BindRequest::decode(&unbind(2)), Err(_));
     }
 
     #[test]

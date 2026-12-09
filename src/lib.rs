@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads what a directory answers: a length or offset that does not fit is \
+                  refused, never a panic; the tests index what they wrote themselves"
+    )
+)]
 
 //! Authenticate by LDAP: a simple bind at the directory with the presented
 //! username and password.
@@ -46,7 +55,7 @@ use channel::Directory;
 use context::Verified;
 use identify::Presented;
 use identify::UserPrincipalName;
-use identify::evidence::{self, PASSWORD};
+use identify::evidence::PASSWORD;
 use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
@@ -73,6 +82,9 @@ pub const PLACEHOLDER: &str = "{username}";
 /// configured otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The message id a bind is sent under after `StartTLS`: the next one.
+const BIND_AFTER_START_TLS: i64 = channel::START_TLS_ID + 1;
+
 /// A value as it may stand inside a DN: RFC 4514 section 2.4's escaping.
 /// A value with nothing to escape is answered as it is.
 #[must_use]
@@ -81,7 +93,7 @@ pub fn escape(value: &str) -> Cow<'_, str> {
     let escaped = |at: usize, character: char| match character {
         '"' | '+' | ',' | ';' | '<' | '>' | '\\' | '=' | '\0' => true,
         '#' => at == 0,
-        ' ' => at == 0 || at + 1 == value.len(),
+        ' ' => at == 0 || value.len().checked_sub(1) == Some(at),
         _ => false,
     };
     if !value
@@ -90,7 +102,7 @@ pub fn escape(value: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(value);
     }
-    let mut out = String::with_capacity(value.len() + 8);
+    let mut out = String::with_capacity(value.len().saturating_add(8));
     for (at, character) in value.char_indices() {
         if character == '\0' {
             out.push_str("\\00");
@@ -270,7 +282,7 @@ impl LdapAuthenticator {
             settings: &self.settings,
         };
         let message_id = match self.protection {
-            Protection::StartTls => channel::START_TLS_ID + 1,
+            Protection::StartTls => BIND_AFTER_START_TLS,
             Protection::Ldaps | Protection::Cleartext => 1,
         };
         let mut stream = directory.open()?;
@@ -289,7 +301,7 @@ impl LdapAuthenticator {
                       has lost nothing"
         )]
         let _ = stream
-            .write_all(&bind::unbind(message_id + 1))
+            .write_all(&bind::unbind(message_id.saturating_add(1)))
             .and_then(|()| stream.flush());
         if response.message_id != message_id {
             return Err(AuthenticateError::new(format!(
@@ -303,12 +315,12 @@ impl LdapAuthenticator {
 
 impl Authenticator for LdapAuthenticator {
     fn mechanism(&self) -> Mechanism {
-        crate::mechanism()
+        mechanism()
     }
 
     fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
         authenticate::account::user_claim(presented, &self.mechanism())?;
-        let password = presented.proof(evidence::PASSWORD).ok_or_else(|| {
+        let password = presented.proof(PASSWORD).ok_or_else(|| {
             AuthenticateError::new(format!(
                 "no '{PASSWORD}' proof was presented with the username '{}'",
                 presented.value
@@ -341,6 +353,7 @@ impl Authenticator for LdapAuthenticator {
 mod tests {
     use super::*;
     use authenticate::mechanism;
+    use identify::evidence;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -429,7 +442,7 @@ mod tests {
     }
 
     fn claim(username: &str, password: &str) -> Presented {
-        Presented::passed(mechanism::username(), username).with_proof(evidence::PASSWORD, password)
+        Presented::passed(mechanism::username(), username).with_proof(PASSWORD, password)
     }
 
     #[test]
@@ -443,8 +456,7 @@ mod tests {
             Verified::Proven
         );
         // A claim the first gate already filed under this mechanism reads too.
-        let filed =
-            Presented::passed(crate::mechanism(), "alice").with_proof(evidence::PASSWORD, "pencil");
+        let filed = Presented::passed(mechanism(), "alice").with_proof(PASSWORD, "pencil");
         assert_eq!(
             verifier
                 .verify(&filed)

@@ -74,6 +74,7 @@ pub fn read_response(message: &[u8]) -> Result<BindResponse, AuthenticateError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_start_tls_request_is_rfc_4511s_and_reads_back() {
@@ -89,9 +90,6 @@ mod tests {
             read_response(&response(&answer)).expect("the message should read back"),
             answer
         );
-        assert!(
-            read_response(&answer.encode()).is_err(),
-            "a bind's response"
-        );
+        assert_matches!(read_response(&answer.encode()), Err(_), "a bind's response");
     }
 }
