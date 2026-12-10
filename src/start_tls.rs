@@ -15,7 +15,7 @@
 //! request and writes the response.
 
 use asn1::ber::expect;
-use asn1::{INTEGER, SEQUENCE, integer, tlv};
+use asn1::{INTEGER, SEQUENCE, integer, tlv, write_tlv};
 use authenticate::AuthenticateError;
 
 use crate::bind::{self, BindResponse};
@@ -34,7 +34,7 @@ pub const START_TLS: &str = "1.3.6.1.4.1.1466.20037";
 pub fn request(message_id: i64) -> Vec<u8> {
     let name = tlv(REQUEST_NAME, START_TLS.as_bytes());
     let mut contents = tlv(INTEGER, &integer(message_id));
-    contents.extend_from_slice(&tlv(EXTENDED_REQUEST, &name));
+    write_tlv(&mut contents, EXTENDED_REQUEST, &name);
     tlv(SEQUENCE, &contents)
 }
 
@@ -74,18 +74,22 @@ pub fn read_response(message: &[u8]) -> Result<BindResponse, AuthenticateError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_start_tls_request_is_rfc_4511s_and_reads_back() {
         let wire = request(1);
         assert_eq!(&wire[..7], [0x30, 0x1d, 0x02, 0x01, 0x01, 0x77, 0x18]);
-        assert_eq!(read_request(&wire).expect("read"), 1);
+        assert_eq!(
+            read_request(&wire).expect("the message should read back"),
+            1
+        );
 
         let answer = BindResponse::answering(1, 52).saying("no certificate");
-        assert_eq!(read_response(&response(&answer)).expect("read"), answer);
-        assert!(
-            read_response(&answer.encode()).is_err(),
-            "a bind's response"
+        assert_eq!(
+            read_response(&response(&answer)).expect("the message should read back"),
+            answer
         );
+        assert_matches!(read_response(&answer.encode()), Err(_), "a bind's response");
     }
 }

@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads what a directory answers: a length or offset that does not fit is \
+                  refused, never a panic; the tests index what they wrote themselves"
+    )
+)]
 
 //! Authenticate by LDAP: a simple bind at the directory with the presented
 //! username and password.
@@ -46,7 +55,8 @@ use channel::Directory;
 use context::Verified;
 use identify::Presented;
 use identify::UserPrincipalName;
-use identify::evidence::{self, PASSWORD};
+use identify::evidence::PASSWORD;
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,27 +82,38 @@ pub const PLACEHOLDER: &str = "{username}";
 /// configured otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The message id a bind is sent under after `StartTLS`: the next one.
+const BIND_AFTER_START_TLS: i64 = channel::START_TLS_ID + 1;
+
 /// A value as it may stand inside a DN: RFC 4514 section 2.4's escaping.
+/// A value with nothing to escape is answered as it is.
 #[must_use]
-pub fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let last = value.chars().count().saturating_sub(1);
-    for (at, character) in value.chars().enumerate() {
-        match character {
-            '"' | '+' | ',' | ';' | '<' | '>' | '\\' | '=' => {
+pub fn escape(value: &str) -> Cow<'_, str> {
+    // Every character escaped is ASCII, so a byte offset places it.
+    let escaped = |at: usize, character: char| match character {
+        '"' | '+' | ',' | ';' | '<' | '>' | '\\' | '=' | '\0' => true,
+        '#' => at == 0,
+        ' ' => at == 0 || value.len().checked_sub(1) == Some(at),
+        _ => false,
+    };
+    if !value
+        .char_indices()
+        .any(|(at, character)| escaped(at, character))
+    {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len().saturating_add(8));
+    for (at, character) in value.char_indices() {
+        if character == '\0' {
+            out.push_str("\\00");
+        } else {
+            if escaped(at, character) {
                 out.push('\\');
-                out.push(character);
             }
-            '\0' => out.push_str("\\00"),
-            '#' | ' ' if at == 0 => {
-                out.push('\\');
-                out.push(character);
-            }
-            ' ' if at == last => out.push_str("\\ "),
-            _ => out.push(character),
+            out.push(character);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Verifies a `username` claim with a `password` proof by binding at a
@@ -261,26 +282,27 @@ impl LdapAuthenticator {
             settings: &self.settings,
         };
         let message_id = match self.protection {
-            Protection::StartTls => channel::START_TLS_ID + 1,
+            Protection::StartTls => BIND_AFTER_START_TLS,
             Protection::Ldaps | Protection::Cleartext => 1,
         };
         let mut stream = directory.open()?;
-        let request = BindRequest {
-            message_id,
-            name: name.to_string(),
-            password: password.to_string(),
-        };
-        stream.write_all(&request.encode()).map_err(|failure| {
-            AuthenticateError::new(format!(
-                "the directory at '{}' cannot be reached: {failure}",
-                self.endpoint
-            ))
-        })?;
+        stream
+            .write_all(&bind::request(message_id, name, password))
+            .map_err(|failure| {
+                AuthenticateError::new(format!(
+                    "the directory at '{}' cannot be reached: {failure}",
+                    self.endpoint
+                ))
+            })?;
         let response = BindResponse::decode(&bind::read_message(&mut stream)?)?;
-        // A directory does not answer an unbind, and one that has already
-        // hung up has lost nothing.
-        let _ = stream.write_all(&bind::unbind(message_id + 1));
-        let _ = stream.flush();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a directory does not answer an unbind, and one that has already hung up \
+                      has lost nothing"
+        )]
+        let _ = stream
+            .write_all(&bind::unbind(message_id.saturating_add(1)))
+            .and_then(|()| stream.flush());
         if response.message_id != message_id {
             return Err(AuthenticateError::new(format!(
                 "the directory answered message {} and the bind was message {message_id}",
@@ -293,12 +315,12 @@ impl LdapAuthenticator {
 
 impl Authenticator for LdapAuthenticator {
     fn mechanism(&self) -> Mechanism {
-        crate::mechanism()
+        mechanism()
     }
 
     fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
         authenticate::account::user_claim(presented, &self.mechanism())?;
-        let password = presented.proof(evidence::PASSWORD).ok_or_else(|| {
+        let password = presented.proof(PASSWORD).ok_or_else(|| {
             AuthenticateError::new(format!(
                 "no '{PASSWORD}' proof was presented with the username '{}'",
                 presented.value
@@ -320,14 +342,8 @@ impl Authenticator for LdapAuthenticator {
         match response.result_code {
             bind::SUCCESS => Ok(Verified::Proven),
             bind::INVALID_CREDENTIALS | bind::NO_SUCH_OBJECT => Ok(Verified::Refused),
-            code => Err(AuthenticateError::new(format!(
-                "the directory answered the bind with {code} ({}){}",
-                bind::result_name(code),
-                if response.diagnostic.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", response.diagnostic)
-                }
+            _ => Err(AuthenticateError::new(format!(
+                "the directory answered the bind with {response}"
             ))),
         }
     }
@@ -337,6 +353,7 @@ impl Authenticator for LdapAuthenticator {
 mod tests {
     use super::*;
     use authenticate::mechanism;
+    use identify::evidence;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -372,24 +389,31 @@ mod tests {
     }
 
     fn directory(binds: usize) -> Directory {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-        let endpoint = listener.local_addr().expect("bound").to_string();
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("a loopback port should be free to bind");
+        let endpoint = listener
+            .local_addr()
+            .expect("a bound listener should have an address")
+            .to_string();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let serving = thread::spawn(move || {
             for _ in 0..binds {
-                let (mut stream, _) = listener.accept().expect("a client");
-                let wire = bind::read_message(&mut stream).expect("a message");
-                let request = BindRequest::decode(&wire).expect("a bind");
+                let (mut stream, _) = listener.accept().expect("the client should connect");
+                let wire =
+                    bind::read_message(&mut stream).expect("the client should send a message");
+                let request =
+                    BindRequest::decode(&wire).expect("the message should be a bind request");
                 record
                     .lock()
-                    .expect("unpoisoned")
+                    .expect("the record should not be poisoned")
                     .push(request.name.clone());
                 stream
                     .write_all(&answer(&request).encode())
-                    .expect("answered");
+                    .expect("the answer should be written");
                 // The client unbinds before it closes.
-                let farewell = bind::read_message(&mut stream).expect("an unbind");
+                let farewell = bind::read_message(&mut stream)
+                    .expect("the client should unbind before it closes");
                 assert_eq!(farewell, bind::unbind(request.message_id + 1));
             }
         });
@@ -403,20 +427,22 @@ mod tests {
     impl Directory {
         fn verifier(&self) -> LdapAuthenticator {
             LdapAuthenticator::new(&self.endpoint, TEMPLATE)
-                .expect("a template")
+                .expect("the template should name the username")
                 .in_the_clear()
                 .with_timeout(Duration::from_secs(2))
         }
 
         fn finish(self) -> Vec<String> {
-            self.serving.join().expect("the directory served");
-            let seen = self.seen.lock().expect("unpoisoned");
+            self.serving
+                .join()
+                .expect("the directory should serve every bind");
+            let seen = self.seen.lock().expect("the record should not be poisoned");
             seen.clone()
         }
     }
 
     fn claim(username: &str, password: &str) -> Presented {
-        Presented::passed(mechanism::username(), username).with_proof(evidence::PASSWORD, password)
+        Presented::passed(mechanism::username(), username).with_proof(PASSWORD, password)
     }
 
     #[test]
@@ -426,13 +452,17 @@ mod tests {
         assert_eq!(
             verifier
                 .verify(&claim("alice", "pencil"))
-                .expect("verified"),
+                .expect("the directory should answer the bind"),
             Verified::Proven
         );
         // A claim the first gate already filed under this mechanism reads too.
-        let filed =
-            Presented::passed(crate::mechanism(), "alice").with_proof(evidence::PASSWORD, "pencil");
-        assert_eq!(verifier.verify(&filed).expect("verified"), Verified::Proven);
+        let filed = Presented::passed(mechanism(), "alice").with_proof(PASSWORD, "pencil");
+        assert_eq!(
+            verifier
+                .verify(&filed)
+                .expect("the directory should answer the bind"),
+            Verified::Proven
+        );
         assert_eq!(verifier.mechanism().name(), "ldap");
         assert_eq!(verifier.endpoint(), directory.endpoint);
         assert_eq!(
@@ -450,7 +480,9 @@ mod tests {
         for name in ["PARTYX\\jane", "jane@PartyX", "jane"] {
             let filed = claim(name, "pencil").with_evidence(evidence::PRINCIPAL_USER, name);
             assert_eq!(
-                verifier.verify(&filed).expect("verified"),
+                verifier
+                    .verify(&filed)
+                    .expect("the directory should answer the bind"),
                 Verified::Proven,
                 "{name}"
             );
@@ -464,7 +496,7 @@ mod tests {
         let verifier = LdapAuthenticator::binding_by_principal("127.0.0.1:9", None);
         let bare = verifier
             .verify(&claim("jane", "pencil"))
-            .expect_err("refused");
+            .expect_err("the claim should be refused");
         assert!(
             bare.message.contains("'jane' is not a user principal name")
                 && bare.message.contains("no default domain"),
@@ -473,7 +505,9 @@ mod tests {
         );
         let filed = claim("PARTYX\\jane", "pencil")
             .with_evidence(evidence::PRINCIPAL_USER, "mallory@partyx");
-        let other = verifier.verify(&filed).expect_err("refused");
+        let other = verifier
+            .verify(&filed)
+            .expect_err("the claim should be refused");
         assert!(
             other.message.contains("'jane@partyx'") && other.message.contains("'mallory@partyx'"),
             "{}",
@@ -486,13 +520,15 @@ mod tests {
         let directory = directory(2);
         let verifier = directory.verifier();
         assert_eq!(
-            verifier.verify(&claim("alice", "pen")).expect("verified"),
+            verifier
+                .verify(&claim("alice", "pen"))
+                .expect("the directory should answer the bind"),
             Verified::Refused
         );
         assert_eq!(
             verifier
                 .verify(&claim("ghost", "pencil"))
-                .expect("verified"),
+                .expect("the directory should answer the bind"),
             Verified::Refused
         );
         directory.finish();
@@ -510,7 +546,7 @@ mod tests {
         assert_eq!(
             verifier
                 .verify(&claim("Smith, John", "pen"))
-                .expect("verified"),
+                .expect("the directory should answer the bind"),
             Verified::Proven
         );
         // An injected DN binds as nobody the directory knows.
@@ -518,7 +554,7 @@ mod tests {
         assert_eq!(
             verifier
                 .verify(&claim(injected, "pencil"))
-                .expect("verified"),
+                .expect("the directory should answer the bind"),
             Verified::Refused
         );
         let seen = directory.finish();
@@ -534,14 +570,14 @@ mod tests {
         let verifier = directory.verifier();
         let busy = verifier
             .verify(&claim("busy", "pencil"))
-            .expect_err("refused");
+            .expect_err("the claim should be refused");
         assert_eq!(
             busy.message,
             "the directory answered the bind with 51 (busy): try again later"
         );
         let crossed = verifier
             .verify(&claim("crossed", "pencil"))
-            .expect_err("refused");
+            .expect_err("the claim should be refused");
         assert!(
             crossed.message.contains("answered message 41"),
             "{}",
@@ -553,22 +589,29 @@ mod tests {
     #[test]
     fn an_empty_password_is_never_sent_and_a_missing_one_is_asked_for_by_name() {
         // No directory stands here: nothing may be sent for either claim.
-        let verifier = LdapAuthenticator::new("127.0.0.1:9", TEMPLATE).expect("a template");
-        let empty = verifier.verify(&claim("alice", "")).expect_err("refused");
+        let verifier = LdapAuthenticator::new("127.0.0.1:9", TEMPLATE)
+            .expect("the template should name the username");
+        let empty = verifier
+            .verify(&claim("alice", ""))
+            .expect_err("the claim should be refused");
         assert!(
             empty.message.contains("proves nothing"),
             "{}",
             empty.message
         );
         let bare = Presented::passed(mechanism::username(), "alice");
-        let missing = verifier.verify(&bare).expect_err("refused");
+        let missing = verifier
+            .verify(&bare)
+            .expect_err("the claim should be refused");
         assert!(
             missing.message.contains("'password' proof"),
             "{}",
             missing.message
         );
         let key = Presented::passed(mechanism::api_key(), "k-1").with_proof("api-key", "s");
-        let other = verifier.verify(&key).expect_err("refused");
+        let other = verifier
+            .verify(&key)
+            .expect_err("the claim should be refused");
         assert!(other.message.contains("'api-key'"), "{}", other.message);
     }
 
@@ -576,12 +619,12 @@ mod tests {
     fn a_directory_that_is_not_there_and_a_template_without_a_name_say_so() {
         let port = net::fixture::unheld().port();
         let verifier = LdapAuthenticator::new(format!("127.0.0.1:{port}"), TEMPLATE)
-            .expect("a template")
+            .expect("the template should name the username")
             .in_the_clear()
             .with_timeout(Duration::from_millis(500));
         let failure = verifier
             .verify(&claim("alice", "pencil"))
-            .expect_err("refused");
+            .expect_err("the claim should be refused");
         assert!(
             failure.message.contains("cannot be reached"),
             "{}",
@@ -589,7 +632,7 @@ mod tests {
         );
 
         let fixed = LdapAuthenticator::new("127.0.0.1:389", "cn=admin,dc=example,dc=org")
-            .expect_err("refused");
+            .expect_err("a template without the username should be refused");
         assert!(fixed.message.contains("'{username}'"), "{}", fixed.message);
     }
 }

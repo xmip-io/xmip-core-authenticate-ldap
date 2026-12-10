@@ -116,15 +116,7 @@ impl Directory<'_> {
         }
         if answer.result_code != bind::SUCCESS {
             return Err(AuthenticateError::new(format!(
-                "the directory refused StartTLS with {} ({}){}, and no bind is sent in the \
-                 clear",
-                answer.result_code,
-                bind::result_name(answer.result_code),
-                if answer.diagnostic.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", answer.diagnostic)
-                }
+                "the directory refused StartTLS with {answer}, and no bind is sent in the clear"
             )));
         }
         Ok(())
@@ -179,12 +171,14 @@ mod tests {
             "[2001:db8::1]:389",
         ] {
             let verifier = LdapAuthenticator::new(endpoint, TEMPLATE)
-                .expect("a template")
+                .expect("the template should name the username")
                 .in_the_clear()
                 .with_timeout(Duration::from_secs(30));
             let started = std::time::Instant::now();
 
-            let refused = verifier.verify(&claim()).expect_err("refused");
+            let refused = verifier
+                .verify(&claim())
+                .expect_err("the bind should be refused");
 
             assert!(refused.message.contains("not on loopback"), "{refused}");
             assert!(
@@ -197,35 +191,55 @@ mod tests {
     /// A directory over loopback that answers `StartTLS` with `code`, and on
     /// success serves TLS as `localhost` and answers one bind inside it.
     fn directory(code: i64) -> (String, Arc<tls::ClientConfig>, thread::JoinHandle<String>) {
-        let signed =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("a cert");
+        let signed = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("a self-signed certificate should be generated");
         let anchor = signed.cert.pem();
         let server = tls::server_config(
             anchor.as_bytes(),
             signed.signing_key.serialize_pem().as_bytes(),
         )
-        .expect("a server config");
-        let trust = Arc::new(tls::trusting(anchor.as_bytes()).expect("a trust store"));
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-        let port = listener.local_addr().expect("bound").port();
+        .expect("the server configuration should build");
+        let trust = Arc::new(
+            tls::trusting(anchor.as_bytes()).expect("the certificate should make a trust store"),
+        );
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("a loopback port should be free to bind");
+        let port = listener
+            .local_addr()
+            .expect("a bound listener should have an address")
+            .port();
         let serving = thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().expect("a client");
-            let id = start_tls::read_request(&bind::read_message(&mut tcp).expect("a message"))
-                .expect("StartTLS");
+            let (mut tcp, _) = listener.accept().expect("the client should connect");
+            let message = bind::read_message(&mut tcp).expect("the client should send a message");
+            let id = start_tls::read_request(&message)
+                .expect("the message should be a StartTLS request");
             let answer = BindResponse::answering(id, code).saying("not today");
             tcp.write_all(&start_tls::response(&answer))
-                .expect("answered");
+                .expect("the answer should be written");
             if code != bind::SUCCESS {
                 // Nothing more may arrive in the clear: the client hangs up.
                 let mut rest = Vec::new();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a client that resets rather than closes has sent nothing more, \
+                              and what did arrive is the answer"
+                )]
                 let _ = tcp.read_to_end(&mut rest);
                 return String::from_utf8_lossy(&rest).into_owned();
             }
-            let mut guarded = tls::server(tcp, Arc::new(server)).expect("tls");
-            let wire = bind::read_message(&mut guarded).expect("a bind");
-            let request = BindRequest::decode(&wire).expect("a bind");
+            let mut guarded =
+                tls::server(tcp, Arc::new(server)).expect("the TLS handshake should start");
+            let wire = bind::read_message(&mut guarded).expect("the client should send a bind");
+            let request = BindRequest::decode(&wire).expect("the message should be a bind request");
             let answer = BindResponse::answering(request.message_id, bind::SUCCESS);
-            guarded.write_all(&answer.encode()).expect("answered");
+            guarded
+                .write_all(&answer.encode())
+                .expect("the answer should be written");
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the unbind is read so the client is not cut off; whether it arrives \
+                          is the client's own business"
+            )]
             let _ = bind::read_message(&mut guarded);
             request.name
         });
@@ -236,14 +250,19 @@ mod tests {
     fn start_tls_then_the_bind_inside_tls_proves_the_username() {
         let (endpoint, trust, serving) = directory(bind::SUCCESS);
         let verifier = LdapAuthenticator::new(endpoint, TEMPLATE)
-            .expect("a template")
+            .expect("the template should name the username")
             .trusting(trust)
             .with_timeout(Duration::from_secs(5));
 
         assert_eq!(verifier.protection(), Protection::StartTls);
-        assert_eq!(verifier.verify(&claim()).expect("bound"), Verified::Proven);
         assert_eq!(
-            serving.join().expect("served"),
+            verifier
+                .verify(&claim())
+                .expect("the bind inside TLS should be answered"),
+            Verified::Proven
+        );
+        assert_eq!(
+            serving.join().expect("the directory should serve"),
             "uid=alice,ou=people,dc=example,dc=org"
         );
     }
@@ -252,11 +271,13 @@ mod tests {
     fn a_start_tls_the_directory_refuses_sends_no_bind_in_the_clear() {
         let (endpoint, trust, serving) = directory(52);
         let verifier = LdapAuthenticator::new(endpoint, TEMPLATE)
-            .expect("a template")
+            .expect("the template should name the username")
             .trusting(trust)
             .with_timeout(Duration::from_secs(5));
 
-        let refused = verifier.verify(&claim()).expect_err("refused");
+        let refused = verifier
+            .verify(&claim())
+            .expect_err("the bind should be refused");
 
         assert!(
             refused
@@ -264,6 +285,11 @@ mod tests {
                 .contains("refused StartTLS with 52 (unavailable): not today"),
             "{refused}"
         );
-        assert!(!serving.join().expect("served").contains("pencil"));
+        assert!(
+            !serving
+                .join()
+                .expect("the directory should serve")
+                .contains("pencil")
+        );
     }
 }
