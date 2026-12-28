@@ -17,6 +17,7 @@
 use asn1::ber::expect;
 use asn1::{ENUMERATED, INTEGER, OCTET_STRING, SEQUENCE, integer, read_integer, tlv, write_tlv};
 use authenticate::AuthenticateError;
+use authenticate::zeroed::Zeroizing;
 use std::fmt;
 use std::io::Read;
 
@@ -93,15 +94,39 @@ fn text(contents: &[u8], what: &str) -> Result<String, AuthenticateError> {
         .map_err(|cause| AuthenticateError::new(format!("the bind's {what} is not UTF-8: {cause}")))
 }
 
+/// `head`, then each of `elements` under its tag, in one buffer with room
+/// for all of it, wiped as it is dropped: one that grew would leave the
+/// password in the smaller buffer it outgrew.
+fn wiped(head: &[u8], elements: &[(u8, &[u8])]) -> Zeroizing<Vec<u8>> {
+    /// The most a tag and a length take: a tag, a count and a `usize`.
+    const HEADER: usize = 2 + size_of::<usize>();
+    let room = elements.iter().fold(head.len(), |room, (_, contents)| {
+        room.saturating_add(HEADER).saturating_add(contents.len())
+    });
+    let mut out = Zeroizing::new(Vec::with_capacity(room));
+    out.extend_from_slice(head);
+    for (tag, contents) in elements {
+        write_tlv(&mut out, *tag, contents);
+    }
+    out
+}
+
 /// The `LDAPMessage` carrying a simple bind under `message_id` as `name`
-/// with `password`, written from what the caller holds.
-pub(crate) fn request(message_id: i64, name: &str, password: &str) -> Vec<u8> {
-    let mut bind = tlv(INTEGER, &integer(VERSION));
-    write_tlv(&mut bind, OCTET_STRING, name.as_bytes());
-    write_tlv(&mut bind, SIMPLE, password.as_bytes());
-    let mut contents = tlv(INTEGER, &integer(message_id));
-    write_tlv(&mut contents, BIND_REQUEST, &bind);
-    tlv(SEQUENCE, &contents)
+/// with `password`, written from what the caller holds and wiped as it is
+/// dropped.
+pub(crate) fn request(message_id: i64, name: &str, password: &str) -> Zeroizing<Vec<u8>> {
+    let bind = wiped(
+        &tlv(INTEGER, &integer(VERSION)),
+        &[
+            (OCTET_STRING, name.as_bytes()),
+            (SIMPLE, password.as_bytes()),
+        ],
+    );
+    let contents = wiped(
+        &tlv(INTEGER, &integer(message_id)),
+        &[(BIND_REQUEST, &bind)],
+    );
+    wiped(&[], &[(SEQUENCE, &contents)])
 }
 
 /// The envelope: the message id, then the operation under `operation`.
@@ -119,8 +144,9 @@ pub struct BindRequest {
     pub message_id: i64,
     /// The DN binding.
     pub name: String,
-    /// The password, in the clear as a simple bind carries it.
-    pub password: String,
+    /// The password, in the clear as a simple bind carries it, wiped as the
+    /// request is dropped.
+    pub password: Zeroizing<String>,
 }
 
 impl fmt::Debug for BindRequest {
@@ -136,7 +162,7 @@ impl fmt::Debug for BindRequest {
 impl BindRequest {
     /// The `LDAPMessage` carrying this bind.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         request(self.message_id, &self.name, &self.password)
     }
 
@@ -159,7 +185,7 @@ impl BindRequest {
         Ok(Self {
             message_id,
             name: text(name, "name")?,
-            password: text(password, "password")?,
+            password: Zeroizing::new(text(password, "password")?),
         })
     }
 }
@@ -279,11 +305,11 @@ mod tests {
         let request = BindRequest {
             message_id: 1,
             name: "cn=a".to_string(),
-            password: "pw".to_string(),
+            password: Zeroizing::new("pw".to_string()),
         };
         let wire = request.encode();
         assert_eq!(
-            wire,
+            *wire,
             [
                 0x30, 0x12, 0x02, 0x01, 0x01, 0x60, 0x0d, 0x02, 0x01, 0x03, 0x04, 0x04, b'c', b'n',
                 b'=', b'a', 0x80, 0x02, b'p', b'w'
@@ -313,7 +339,7 @@ mod tests {
         let request = BindRequest {
             message_id: 1,
             name: String::new(),
-            password: "x".to_string(),
+            password: Zeroizing::new("x".to_string()),
         };
         let failure =
             BindResponse::decode(&request.encode()).expect_err("the message should be refused");
@@ -329,7 +355,7 @@ mod tests {
         let mut wire = BindRequest {
             message_id: 1,
             name: String::new(),
-            password: String::new(),
+            password: Zeroizing::default(),
         }
         .encode();
         wire[9] = 2;
