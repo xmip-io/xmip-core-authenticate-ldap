@@ -10,7 +10,7 @@
 //! peer connected to must be a loopback address before anything is sent.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use authenticate::AuthenticateError;
@@ -72,7 +72,8 @@ impl Directory<'_> {
     /// directory that cannot be reached, a `StartTLS` it refuses, or a TLS
     /// handshake that cannot start.
     pub fn open(&self) -> Result<Box<dyn Channel>, AuthenticateError> {
-        if self.protection == Protection::Cleartext && !names_loopback(self.host()) {
+        if self.protection == Protection::Cleartext && !net::authority::names_loopback(self.host())
+        {
             return Err(self.cleartext_refused());
         }
         let mut tcp = net::connect(self.endpoint, Some(self.timeout))
@@ -133,15 +134,6 @@ impl Directory<'_> {
                 ))
             })
     }
-}
-
-/// Whether `host` names this machine without being resolved: `localhost`,
-/// or an address in `127.0.0.0/8` or `::1`.
-fn names_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
