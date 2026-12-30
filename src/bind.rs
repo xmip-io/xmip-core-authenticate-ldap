@@ -16,8 +16,8 @@
 // bytes, which the DER reader refuses.
 use asn1::ber::expect;
 use asn1::{ENUMERATED, INTEGER, OCTET_STRING, SEQUENCE, integer, read_integer, tlv, write_tlv};
-use authenticate::AuthenticateError;
-use authenticate::zeroed::Zeroizing;
+use identity::authenticate::AuthenticateError;
+use identity::authenticate::zeroed::Zeroizing;
 use std::fmt;
 use std::io::Read;
 

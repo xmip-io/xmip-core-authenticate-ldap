@@ -1,6 +1,6 @@
-# xmip-core-authenticate-ldap
+# xmip-core-identity-ldap
 
-Authenticate by LDAP (Lightweight Directory Access Protocol): proves a username and password by a simple bind at the directory, RFC 4511 inside TLS (Transport Layer Security). A technology of [xmip-core-authenticate](https://github.com/xmip-io/xmip-core-authenticate).
+Authenticate by LDAP (Lightweight Directory Access Protocol): proves a username and password by a simple bind at the directory, RFC 4511 inside TLS (Transport Layer Security). A technology of [xmip-core-identity](https://github.com/xmip-io/xmip-core-identity).
 
 It is inward alone: the bind checks a password a sender presented, and
 nothing is presented outward. The module declares its mechanism, `ldap`

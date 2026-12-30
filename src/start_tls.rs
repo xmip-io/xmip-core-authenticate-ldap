@@ -16,7 +16,7 @@
 
 use asn1::ber::expect;
 use asn1::{INTEGER, SEQUENCE, integer, tlv, write_tlv};
-use authenticate::AuthenticateError;
+use identity::authenticate::AuthenticateError;
 
 use crate::bind::{self, BindResponse};
 

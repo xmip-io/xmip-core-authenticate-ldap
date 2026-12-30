@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use authenticate::AuthenticateError;
+use identity::authenticate::AuthenticateError;
 
 use crate::bind;
 use crate::start_tls;
@@ -140,11 +140,11 @@ impl Directory<'_> {
 mod tests {
     use super::*;
     use crate::{BindRequest, BindResponse, LdapAuthenticator};
-    use authenticate::Authenticator;
-    use authenticate::mechanism;
     use context::Verified;
-    use identify::Presented;
-    use identify::evidence;
+    use identity::authenticate::Authenticator;
+    use identity::authenticate::mechanism;
+    use identity::identify::Presented;
+    use identity::identify::evidence;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;

@@ -50,12 +50,12 @@ pub mod start_tls;
 pub use bind::{BindRequest, BindResponse};
 pub use channel::Protection;
 
-use authenticate::{AuthenticateError, Authenticator};
 use channel::Directory;
 use context::Verified;
-use identify::Presented;
-use identify::UserPrincipalName;
-use identify::evidence::PASSWORD;
+use identity::authenticate::{AuthenticateError, Authenticator};
+use identity::identify::Presented;
+use identity::identify::UserPrincipalName;
+use identity::identify::evidence::PASSWORD;
 use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
@@ -319,7 +319,7 @@ impl Authenticator for LdapAuthenticator {
     }
 
     fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
-        authenticate::account::user_claim(presented, &self.mechanism())?;
+        identity::authenticate::account::user_claim(presented, &self.mechanism())?;
         let password = presented.proof(PASSWORD).ok_or_else(|| {
             AuthenticateError::new(format!(
                 "no '{PASSWORD}' proof was presented with the username '{}'",
@@ -336,7 +336,7 @@ impl Authenticator for LdapAuthenticator {
         }
         let name = self.bind_name(&presented.value)?;
         if let Some(read) = self.principal(&presented.value) {
-            authenticate::account::same_account(presented, &read)?;
+            identity::authenticate::account::same_account(presented, &read)?;
         }
         let response = self.bind(&name, password)?;
         match response.result_code {
@@ -352,8 +352,8 @@ impl Authenticator for LdapAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use authenticate::mechanism;
-    use identify::evidence;
+    use identity::authenticate::mechanism;
+    use identity::identify::evidence;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
