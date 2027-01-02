@@ -29,7 +29,7 @@ tls = { workspace = true }
 
 [dev-dependencies]
 # The certificate the in-process directory serves TLS with.
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # A loopback address no one holds, for what a test wants nothing listening
 # at or binds later (`net::fixture::unheld`).
 net = { workspace = true, features = ["test-support"] }
